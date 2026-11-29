@@ -178,7 +178,7 @@
         'highpassFreq', 'lowpassFreq', 'peakingGain', 'peakingFreq', 'peakingQ', 'gain',
         'agcTarget', 'maxBoost', 'gateThresh', 'hangTime', 'recoveryTime', 'compGain',
         'notchQ', 'maxNotches', 'notchRange', 'notchCenter', 'compHPF', 'compLPF',
-        'airGain', 'airFreq', 'nr_gain', 'nr_alpha', 'nr_snr', 'nr_comb', 'nr_speech_mode',
+        'airGain', 'airFreq', 'nr_gain', 'nr_level', 'nr_alpha', 'nr_snr', 'nr_comb', 'nr_speech_mode',
         'dtln_gain', 'dtln_floor', 'dtln_presence', 'dtln_mix', 'rn_target', 'rn_boost', 'rn_mix',
         'humFrequency', 'humHarmonics', 'expanderThresholdDb', 'expanderFloorDb', 'expanderRatio', 'limiterCeilingDb'
     ];
@@ -730,7 +730,6 @@
             const fftBitRev = new Uint16Array(FFT_SIZE);
             const fftCos = new Float32Array(FFT_SIZE / 2);
             const fftSin = new Float32Array(FFT_SIZE / 2);
-            const fftWindow = new Float32Array(FFT_SIZE);
             for (let i = 0; i < FFT_SIZE; i++) {
                 let j = 0;
                 let value = i;
@@ -739,7 +738,6 @@
                     value >>= 1;
                 }
                 fftBitRev[i] = j;
-                fftWindow[i] = Math.sin(Math.PI * i / FFT_SIZE);
             }
             for (let i = 0; i < FFT_SIZE / 2; i++) {
                 const angle = -2 * Math.PI * i / FFT_SIZE;
@@ -799,16 +797,7 @@
                     this.gain = 1;
                     this.hang = 0;
                     this.noise = 0.001;
-                    this.silentFrames = 0;
-                    this.warmupSamples = 0;
-                    this.nrInput = new Float32Array(4096 + FFT_SIZE);
-                    this.nrOutput = new Float32Array(4096 + FFT_SIZE);
-                    this.nrReal = new Float32Array(FFT_SIZE);
-                    this.nrImag = new Float32Array(FFT_SIZE);
-                    this.nrNoise = new Float32Array(FFT_SIZE / 2 + 1);
-                    this.nrLastGain = new Float32Array(FFT_SIZE / 2 + 1).fill(1);
-                    this.nrMagnitude = new Float32Array(FFT_SIZE / 2 + 1);
-                    this.nrInitialized = false;
+                    this.nrState = null;
                     this.nrPending = new Float32Array(4096);
                     this.nrPendingLength = 0;
                     this.nrReady = new Float32Array(8192);
@@ -830,13 +819,7 @@
                             this.gain = 1;
                             this.hang = 0;
                             this.noise = 0.001;
-                            this.silentFrames = 0;
-                            this.warmupSamples = 2048;
-                            this.nrInput.fill(0);
-                            this.nrOutput.fill(0);
-                            this.nrNoise.fill(1e-9);
-                            this.nrLastGain.fill(1);
-                            this.nrInitialized = false;
+                            this.nrState = null;
                             this.nrPending.fill(0);
                             this.nrPendingLength = 0;
                             this.nrReady.fill(0);
@@ -849,15 +832,13 @@
                     };
                 }
                 processSpectralBlock(block) {
-                    processNoiseReductionBlock(this, block, workletFft, FFT_SIZE, HOP_SIZE, fftWindow, sampleRate);
+                    processNoiseReductionBlock(this, block, workletFft, sampleRate);
                 }
                 process(inputs, outputs) {
                     const input = inputs[0] && inputs[0][0];
                     const output = outputs[0] && outputs[0][0];
                     if (!input || !output) return true;
                     const settings = this.settings;
-                    let blockPeak = 0;
-                    for (let i = 0; i < input.length; i++) blockPeak = Math.max(blockPeak, Math.abs(input[i]));
                     if (this.stage === 'nr') {
                         if (!settings.enabled) {
                             output.set(input);
@@ -865,10 +846,10 @@
                         }
                         for (let i = 0; i < input.length; i++) this.nrPending[this.nrPendingLength + i] = input[i];
                         this.nrPendingLength += input.length;
-                        while (this.nrPendingLength >= 4096) {
-                            this.processSpectralBlock(this.nrPending.slice(0, 4096));
-                            this.nrPending.copyWithin(0, 4096, this.nrPendingLength);
-                            this.nrPendingLength -= 4096;
+                        while (this.nrPendingLength >= HOP_SIZE) {
+                            this.processSpectralBlock(this.nrPending.subarray(0, HOP_SIZE));
+                            this.nrPending.copyWithin(0, HOP_SIZE, this.nrPendingLength);
+                            this.nrPendingLength -= HOP_SIZE;
                         }
                         if (this.nrReadyLength >= input.length) {
                             output.set(this.nrReady.subarray(0, input.length));
@@ -879,20 +860,10 @@
                         }
                         return true;
                     }
-                    if (this.stage === 'nr') {
-                        if (blockPeak < 0.00001) this.silentFrames++;
-                        else if (this.silentFrames > 20) {
-                            this.noise = Math.max(0.001, blockPeak * 0.1);
-                            this.warmupSamples = 2048;
-                            this.silentFrames = 0;
-                        } else this.silentFrames = 0;
-                    }
                     for (let i = 0; i < input.length; i++) {
                         let sample = input[i];
                         if (this.stage === 'nb' && settings.nb_enabled) {
                             sample = processNoiseBlanker(this, sample, settings, sampleRate);
-                        } else if (this.stage === 'nr') {
-                            // NR is processed as a spectral block below, not per sample.
                         } else if (this.stage === 'comp' && settings.comp_enabled) {
                             sample = processCompressor(this, sample, settings, sampleRate);
                         } else if (this.stage === 'expander') {
@@ -901,62 +872,6 @@
                             sample = processOutputLimiterSample(this.limiterState, sample, settings, sampleRate);
                         }
                         output[i] = sample;
-                    }
-                    if (this.stage === 'nr') {
-                        if (!settings.enabled) {
-                            output.set(input);
-                            return true;
-                        }
-                        const bufferSize = input.length;
-                        this.nrInput.copyWithin(0, bufferSize, bufferSize + FFT_SIZE);
-                        this.nrInput.set(input, FFT_SIZE);
-                        this.nrOutput.copyWithin(0, bufferSize, bufferSize + FFT_SIZE);
-                        this.nrOutput.fill(0, FFT_SIZE);
-                        const alpha = settings.alpha;
-                        const threshold = Math.pow(10, settings.snr / 20);
-                        const outputGain = Math.pow(10, settings.gain / 20);
-                        const comb = settings.comb === undefined ? 0.5 : settings.comb;
-                        const speechMode = !!settings.speech_mode;
-                        const noiseRise = 1 + (1 - (speechMode && alpha > 0.98 ? 0.95 : alpha)) * 0.01;
-                        for (let block = 0; block < bufferSize / HOP_SIZE; block++) {
-                            const position = block * HOP_SIZE + FFT_SIZE - HOP_SIZE;
-                            for (let k = 0; k < FFT_SIZE; k++) this.nrReal[k] = this.nrInput[position + k] * fftWindow[k];
-                            this.nrImag.fill(0);
-                            workletFft(this.nrReal, this.nrImag, false);
-                            for (let k = 0; k <= FFT_SIZE / 2; k++) {
-                                const magnitude = Math.sqrt(this.nrReal[k] * this.nrReal[k] + this.nrImag[k] * this.nrImag[k]);
-                                this.nrMagnitude[k] = magnitude;
-                                const currentAlpha = speechMode && magnitude < this.nrNoise[k] * 0.5 ? 0.90 : alpha;
-                                if (magnitude < this.nrNoise[k]) this.nrNoise[k] = currentAlpha * this.nrNoise[k] + (1 - currentAlpha) * magnitude;
-                                else this.nrNoise[k] = this.nrNoise[k] * noiseRise + 1e-6;
-                                this.nrNoise[k] = Math.max(this.nrNoise[k], 1e-9);
-                            }
-                            if (!this.nrInitialized) {
-                                for (let k = 0; k <= FFT_SIZE / 2; k++) this.nrNoise[k] = Math.max(this.nrMagnitude[k], 1e-6);
-                                this.nrInitialized = true;
-                            }
-                            for (let k = 0; k <= FFT_SIZE / 2; k++) {
-                                const frequency = k * sampleRate / FFT_SIZE;
-                                let localThreshold = threshold;
-                                const magnitude = this.nrMagnitude[k];
-                                const peak = k > 1 && k < FFT_SIZE / 2 - 1 && magnitude >= this.nrMagnitude[k - 1] && magnitude >= this.nrMagnitude[k + 1];
-                                if (frequency > 100 && frequency < 9000) localThreshold *= peak ? 1 - 0.95 * comb : 1 + 0.9 * comb;
-                                else localThreshold *= 1.2;
-                                const snr = magnitude / (this.nrNoise[k] + 0.000001);
-                                let gain = snr < localThreshold ? Math.pow(snr / localThreshold, 2) : 1;
-                                gain = Math.max(gain, 0.005);
-                                this.nrLastGain[k] = gain > this.nrLastGain[k] ? this.nrLastGain[k] * 0.4 + gain * 0.6 : this.nrLastGain[k] * 0.95 + gain * 0.05;
-                                this.nrReal[k] *= this.nrLastGain[k];
-                                this.nrImag[k] *= this.nrLastGain[k];
-                                if (k > 0 && k < FFT_SIZE / 2) {
-                                    this.nrReal[FFT_SIZE - k] *= this.nrLastGain[k];
-                                    this.nrImag[FFT_SIZE - k] *= this.nrLastGain[k];
-                                }
-                            }
-                            workletFft(this.nrReal, this.nrImag, true);
-                            for (let k = 0; k < FFT_SIZE; k++) this.nrOutput[position + k] += this.nrReal[k] * fftWindow[k];
-                        }
-                        for (let i = 0; i < bufferSize; i++) output[i] = this.nrOutput[i] * outputGain;
                     }
                     return true;
                 }
@@ -1009,10 +924,6 @@
             location.hostname === '::1';
     }
 
-    function is_stereo_bypass(modulation) {
-        return ['iq', 'bcfm', 'hdr'].includes(String(modulation).toLowerCase());
-    }
-
     function connectFilterChain(ctx) {
         const chain = [
             activeFilters.inputProxy,
@@ -1039,10 +950,6 @@
         chain.forEach(function (node) {
             try { node.disconnect(); } catch (error) { }
         });
-        if (is_stereo_bypass(get_modulation())) {
-            originalConnect.call(activeFilters.inputProxy, ctx.destination);
-            return;
-        }
         for (let i = 0; i < chain.length - 1; i++) chain[i].connect(chain[i + 1]);
         originalConnect.call(activeFilters.outputAnalyser, ctx.destination);
     }
@@ -1338,7 +1245,6 @@
             }
 
             // Start monitoring loops
-            install_modulation_hook();
             setInterval(check_modulation_loop, 500);
             setInterval(process_audio_analysis, 50); // Polling for AutoNotch
 
@@ -2143,31 +2049,15 @@
         return 'ssb'; // Fallback
     }
 
-    function install_modulation_hook() {
-        if (typeof DemodulatorPanel === 'undefined' || !DemodulatorPanel.prototype ||
-            typeof DemodulatorPanel.prototype.setMode !== 'function') return;
-        const originalSetMode = DemodulatorPanel.prototype.setMode;
-        DemodulatorPanel.prototype.setMode = function () {
-            const result = originalSetMode.apply(this, arguments);
-            check_modulation_loop();
-            return result;
-        };
-    }
-
     function check_modulation_loop() {
         let current_mod = get_modulation();
 
         if (current_mod && current_mod !== last_modulation) {
-            const wasBypassed = is_stereo_bypass(last_modulation);
-            const isBypassed = is_stereo_bypass(current_mod);
             // Save current settings to store before switching
             let oldKey = get_config_mode(last_modulation);
             settings_store[oldKey] = JSON.parse(JSON.stringify(override_settings));
 
             last_modulation = current_mod;
-            if (wasBypassed !== isBypassed && activeFilters.inputProxy && activeFilters.outputAnalyser) {
-                connectFilterChain(activeFilters.inputProxy.context);
-            }
 
             // Reset NR state before applying new settings for the new mode
             if (is_nr_enabled && activeFilters.reset_nr) {
@@ -2215,10 +2105,7 @@
         let nrSettings = {
             enabled: is_nr_enabled,
             gain: (override_settings.nr_gain !== null && override_settings.nr_gain !== undefined) ? override_settings.nr_gain : (baseSettings.nr_gain || 0),
-            alpha: (override_settings.nr_alpha !== null && override_settings.nr_alpha !== undefined) ? override_settings.nr_alpha : (baseSettings.nr_alpha || 0.95),
-            snr: (override_settings.nr_snr !== null && override_settings.nr_snr !== undefined) ? override_settings.nr_snr : (baseSettings.nr_snr || 10),
-            comb: (override_settings.nr_comb !== null && override_settings.nr_comb !== undefined) ? override_settings.nr_comb : (baseSettings.nr_comb !== undefined ? baseSettings.nr_comb : 0.5),
-            speech_mode: (override_settings.nr_speech_mode !== null && override_settings.nr_speech_mode !== undefined) ? override_settings.nr_speech_mode : (baseSettings.nr_speech_mode !== undefined ? baseSettings.nr_speech_mode : false)
+            level: (override_settings.nr_level !== null && override_settings.nr_level !== undefined) ? override_settings.nr_level : 15
         };
 
         dynSettings = {
@@ -2615,6 +2502,7 @@
             override_settings.peakingFreq = null;
             override_settings.peakingQ = null;
             override_settings.nr_gain = null;
+            override_settings.nr_level = null;
             override_settings.nr_alpha = null;
             override_settings.nr_snr = null;
             override_settings.nr_speech_mode = null;
@@ -2625,6 +2513,7 @@
                 settings_store[modKey].peakingFreq = null;
                 settings_store[modKey].peakingQ = null;
                 settings_store[modKey].nr_gain = null;
+                settings_store[modKey].nr_level = null;
                 settings_store[modKey].nr_alpha = null;
                 settings_store[modKey].nr_snr = null;
                 settings_store[modKey].nr_speech_mode = null;
@@ -3245,9 +3134,7 @@
             var defVal = CONFIG[get_config_mode(last_modulation)][key];
             if (defVal === undefined) {
                 if (key === 'nr_gain') defVal = 0;
-                else if (key === 'nr_alpha') defVal = 0.95;
-                else if (key === 'nr_snr') defVal = 10;
-                else if (key === 'nr_comb') defVal = 0.5;
+                else if (key === 'nr_level') defVal = 15;
             }
             var val = (override_settings[key] !== null && override_settings[key] !== undefined) ? override_settings[key] : defVal;
 
@@ -3277,39 +3164,7 @@
         }
 
         menu.appendChild(createSlider('Gain (dB)', 'nr_gain', -60, 60, 1, 1));
-        menu.appendChild(createSlider('Alpha (Smooth)', 'nr_alpha', 0.90, 0.9999, 0.0001));
-        menu.appendChild(createSlider('Active SNR (dB)', 'nr_snr', -10, 40, 1, 1));
-
-        menu.appendChild(createSlider('Comb Strength', 'nr_comb', 0.0, 1.0, 0.05));
-
-        var speechDiv = document.createElement('div');
-        speechDiv.style.marginTop = '10px';
-        speechDiv.style.borderTop = '1px solid #444';
-        speechDiv.style.paddingTop = '5px';
-
-        var speechLbl = document.createElement('label');
-        speechLbl.style.display = 'flex';
-        speechLbl.style.alignItems = 'center';
-        speechLbl.style.cursor = 'pointer';
-
-        var speechChk = document.createElement('input');
-        speechChk.type = 'checkbox';
-
-        let modKey = get_config_mode(last_modulation);
-        let base = CONFIG[modKey];
-        speechChk.checked = (override_settings.nr_speech_mode !== null && override_settings.nr_speech_mode !== undefined) ? override_settings.nr_speech_mode : (base.nr_speech_mode !== undefined ? base.nr_speech_mode : false);
-
-        speechChk.style.marginRight = '8px';
-        speechChk.onchange = function() {
-            override_settings.nr_speech_mode = speechChk.checked;
-            apply_filter_settings();
-            saveSettings();
-        };
-
-        speechLbl.appendChild(speechChk);
-        speechLbl.appendChild(document.createTextNode('Speech Mode (Fast Adapt)'));
-        speechDiv.appendChild(speechLbl);
-        menu.appendChild(speechDiv);
+        menu.appendChild(createSlider('Reduction (dB)', 'nr_level', 0, 30, 1, 1));
         });
     }
 
