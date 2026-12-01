@@ -1751,7 +1751,7 @@
             schedule_nr_resync();
         }
 
-        var btnAiObj = createBtn('AI', 'Enable/Disable AI Speech Enhancement (DTLN, best for AM). Long press for settings.', true, () => is_dtln_enabled && dtln.engine === 'dtln', () => select_ai_engine('dtln'), (rect) => show_dtln_menu(rect));
+        var btnAiObj = createBtn('DT', 'Enable/Disable AI Speech Enhancement (DTLN, best for AM). Long press for settings.', true, () => is_dtln_enabled && dtln.engine === 'dtln', () => select_ai_engine('dtln'), (rect) => show_dtln_menu(rect));
         var btnRnObj = createBtn('RN', 'Enable/Disable AI Speech Enhancement (RNNoise). Long press for settings.', true, () => is_dtln_enabled && dtln.engine === 'rnnoise', () => select_ai_engine('rnnoise'), (rect) => show_rnnoise_menu(rect));
         dtln.buttons.dtln = btnAiObj;
         dtln.buttons.rnnoise = btnRnObj;
