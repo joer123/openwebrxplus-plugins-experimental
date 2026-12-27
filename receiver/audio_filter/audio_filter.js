@@ -416,7 +416,7 @@
         rnDry: [],
         aiEnvelope: 0.01,
         aiLastGain: 1,
-        inputBoost: Math.pow(10, 12 / 20),
+        inputBoost: Math.pow(10, 18 / 20),
         rnVadProbability: 0,
         rnVadHangFrames: 0,
         session1: null,
