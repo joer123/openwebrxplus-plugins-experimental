@@ -10,9 +10,10 @@
         const phase = dependencies.phase;
         const fft = dependencies.fft;
         const ort = dependencies.ort;
+        const inputBoost = dtln.inputBoost || 1;
 
         dtln.winBuf.copyWithin(0, hopSize, blockSize);
-        for (let i = 0; i < hopSize; i++) dtln.winBuf[blockSize - hopSize + i] = hop[i];
+        for (let i = 0; i < hopSize; i++) dtln.winBuf[blockSize - hopSize + i] = hop[i] * inputBoost;
 
         real.set(dtln.winBuf);
         imag.fill(0);
@@ -49,7 +50,7 @@
 
         dtln.outBuf.copyWithin(0, hopSize, blockSize);
         dtln.outBuf.fill(0, blockSize - hopSize);
-        for (let i = 0; i < blockSize; i++) dtln.outBuf[i] += outputBlock[i];
+        for (let i = 0; i < blockSize; i++) dtln.outBuf[i] += outputBlock[i] / inputBoost;
 
         const delayedDry = dtln.dryDelay.splice(0, hopSize);
         for (let i = 0; i < hopSize; i++) dtln.dryDelay.push(hop[i]);

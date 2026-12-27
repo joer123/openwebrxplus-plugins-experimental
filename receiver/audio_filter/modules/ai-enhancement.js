@@ -75,6 +75,7 @@
         }
 
         async function processHop(state, hop) {
+            const inputBoost = state.inputBoost || 1;
             let peak = 0;
             for (let i = 0; i < hop.length; i++) peak = Math.max(peak, Math.abs(hop[i]));
             if (peak > state.aiEnvelope) state.aiEnvelope = state.aiEnvelope * 0.6 + peak * 0.4;
@@ -88,7 +89,7 @@
             const startGain = state.aiLastGain;
             const frame = new Float32Array(hop.length);
             for (let i = 0; i < hop.length; i++) {
-                frame[i] = hop[i] * (startGain + (targetGain - startGain) * (i / hop.length));
+                frame[i] = hop[i] * inputBoost * (startGain + (targetGain - startGain) * (i / hop.length));
             }
             state.aiLastGain = targetGain;
 
@@ -102,7 +103,7 @@
             const output = new Float32Array(processed.length);
             for (let i = 0; i < processed.length; i++) {
                 const gain = startGain + (targetGain - startGain) * (i / hop.length);
-                output[i] = (processed[i] / gain) * state.rnWetMix + delayedDry[i] * (1 - state.rnWetMix);
+                output[i] = (processed[i] / (inputBoost * gain)) * state.rnWetMix + delayedDry[i] * (1 - state.rnWetMix);
             }
             return output;
         }
