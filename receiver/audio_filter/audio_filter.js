@@ -294,6 +294,16 @@
     const DTLN_RING_SIZE = 65536;
     const DTLN_STATE_LEN = 1 * 2 * 128 * 2;
     const RNNOISE_FRAME = 480;
+    const AI_MAX_QUEUE_SECONDS = 0.12;
+    let aiLastOverrunWarning = 0;
+
+    function ai_warn_overrun() {
+        const now = Date.now();
+        if (now - aiLastOverrunWarning >= 5000) {
+            console.warn('[audio_filter] AI audio processing is falling behind; stale audio was dropped to limit latency.');
+            aiLastOverrunWarning = now;
+        }
+    }
 
     const dtlnBitRev = new Uint16Array(DTLN_BLOCK);
     const dtlnCos = new Float32Array(DTLN_BLOCK / 2);
@@ -539,6 +549,7 @@
         is_dtln_enabled = false;
         localStorage.setItem('openwebrx-audio-filter-ai-engine', 'none');
         if (dtln.ioPort) dtln.ioPort.postMessage({ type: 'settings', enabled: false });
+        if (activeFilters.nrSettings) apply_filter_settings();
     }
 
     async function dtln_ensure_loaded() {
@@ -662,10 +673,18 @@
     }
 
     function dtln_push_input(samples) {
-        for (let i = 0; i < samples.length; i++) {
+        const limit = Math.min(DTLN_RING_SIZE, Math.ceil(dtln.ctxRate * AI_MAX_QUEUE_SECONDS));
+        const start = Math.max(0, samples.length - limit);
+        const excess = Math.max(0, dtln.inCount + samples.length - start - limit);
+        if (start || excess) {
+            dtln.inHead = (dtln.inHead + excess) % DTLN_RING_SIZE;
+            dtln.inCount -= excess;
+            ai_warn_overrun();
+        }
+        for (let i = start; i < samples.length; i++) {
             dtln.inRing[dtln.inTail] = samples[i];
             dtln.inTail = (dtln.inTail + 1) % DTLN_RING_SIZE;
-            if (dtln.inCount < DTLN_RING_SIZE) dtln.inCount++;
+            dtln.inCount++;
         }
     }
 
@@ -674,12 +693,18 @@
         node.isCustomFilter = true;
         dtln.ioPort = null;
         dtln.outputSink = function (chunk) {
-            for (let i = 0; i < chunk.length; i++) {
-                if (dtln.outCount < DTLN_RING_SIZE) {
-                    dtln.outRing[dtln.outTail] = chunk[i];
-                    dtln.outTail = (dtln.outTail + 1) % DTLN_RING_SIZE;
-                    dtln.outCount++;
-                }
+            const limit = Math.min(DTLN_RING_SIZE, Math.ceil(ctx.sampleRate * AI_MAX_QUEUE_SECONDS));
+            const start = Math.max(0, chunk.length - limit);
+            const excess = Math.max(0, dtln.outCount + chunk.length - start - limit);
+            if (start || excess) {
+                dtln.outHead = (dtln.outHead + excess) % DTLN_RING_SIZE;
+                dtln.outCount -= excess;
+                ai_warn_overrun();
+            }
+            for (let i = start; i < chunk.length; i++) {
+                dtln.outRing[dtln.outTail] = chunk[i];
+                dtln.outTail = (dtln.outTail + 1) % DTLN_RING_SIZE;
+                dtln.outCount++;
             }
         };
 
@@ -712,7 +737,13 @@
         });
         node.isCustomFilter = true;
         node.port.onmessage = function (event) {
-            if (event.data && event.data.type === 'input') dtln_push_input(event.data.samples);
+            if (!event.data) return;
+            if (event.data.type === 'input') {
+                if (ctx.currentTime - event.data.time > AI_MAX_QUEUE_SECONDS) ai_warn_overrun();
+                else dtln_push_input(event.data.samples);
+            } else if (event.data.type === 'overrun') {
+                ai_warn_overrun();
+            }
         };
         if (node.port.start) node.port.start();
         dtln.ioPort = node.port;
@@ -885,22 +916,54 @@
                     this.enabled = false;
                     this.outQueue = [];
                     this.outOffset = 0;
+                    this.outCount = 0;
+                    this.lastOverrunWarning = -Infinity;
                     this.port.onmessage = (event) => {
                         const d = event.data;
-                        if (d.type === 'settings') this.enabled = !!d.enabled;
-                        else if (d.type === 'output') this.outQueue.push(d.samples);
-                        else if (d.type === 'reset') { this.outQueue = []; this.outOffset = 0; }
+                        if (d.type === 'settings') {
+                            this.enabled = !!d.enabled;
+                            if (!this.enabled) this.resetOutput();
+                        } else if (d.type === 'output' && this.enabled) {
+                            let samples = d.samples;
+                            let excess = Math.max(0, this.outCount + samples.length - Math.ceil(sampleRate * ${AI_MAX_QUEUE_SECONDS}));
+                            if (excess > 0 && currentTime - this.lastOverrunWarning >= 5) {
+                                this.port.postMessage({ type: 'overrun' });
+                                this.lastOverrunWarning = currentTime;
+                            }
+                            while (excess > 0 && this.outQueue.length) {
+                                const available = this.outQueue[0].length - this.outOffset;
+                                const drop = Math.min(excess, available);
+                                this.outOffset += drop;
+                                this.outCount -= drop;
+                                excess -= drop;
+                                if (this.outOffset === this.outQueue[0].length) {
+                                    this.outQueue.shift();
+                                    this.outOffset = 0;
+                                }
+                            }
+                            if (excess > 0) samples = samples.subarray(excess);
+                            if (samples.length) {
+                                this.outQueue.push(samples);
+                                this.outCount += samples.length;
+                            }
+                        } else if (d.type === 'reset') this.resetOutput();
                     };
+                }
+                resetOutput() {
+                    this.outQueue = [];
+                    this.outOffset = 0;
+                    this.outCount = 0;
                 }
                 process(inputs, outputs) {
                     const input = inputs[0] && inputs[0][0];
                     const output = outputs[0] && outputs[0][0];
                     if (!input || !output) return true;
-                    if (this.enabled) this.port.postMessage({ type: 'input', samples: input.slice() });
+                    if (this.enabled) this.port.postMessage({ type: 'input', samples: input.slice(), time: currentTime });
                     for (let i = 0; i < output.length; i++) {
                         if (this.outQueue.length > 0) {
                             const chunk = this.outQueue[0];
                             output[i] = chunk[this.outOffset++];
+                            this.outCount--;
                             if (this.outOffset >= chunk.length) { this.outQueue.shift(); this.outOffset = 0; }
                         } else {
                             output[i] = input[i];
@@ -1172,7 +1235,7 @@
             activeFilters.workletActive = true;
             connectFilterChain(ctx);
             apply_filter_settings();
-            if (is_nr_enabled) activeFilters.reset_nr();
+            if (activeFilters.nrSettings.enabled) activeFilters.reset_nr();
             }).catch(function (error) {
                 console.warn('[audio_filter] AudioWorklet stages unavailable; using ScriptProcessorNode fallback:', error);
                 setupScriptProcessorStages(ctx);
@@ -1694,11 +1757,10 @@
             if (!is_autonotch_enabled) window.AudioFilterModules.autoNotch.disable(activeFilters.notches);
         }, (rect) => show_notch_menu(rect)).element;
 
-        var btnNR = createBtn('NR', 'Enable/Disable Noise Reduction. Long press for settings.', true, () => is_nr_enabled, () => {
+        var btnNR = createBtn('NR', 'Enable/Disable standalone Noise Reduction. Also used automatically with DT or RN. Long press for settings.', true, () => is_nr_enabled, () => {
             is_nr_enabled = !is_nr_enabled;
             localStorage.setItem('openwebrx-audio-filter-nr', is_nr_enabled);
             apply_filter_settings();
-            if (is_nr_enabled && activeFilters.reset_nr) activeFilters.reset_nr();
         }, (rect) => show_nr_menu(rect)).element;
 
         var btnEq = createBtn('EQ', 'Enable/Disable Equalizer. Long press for settings.', true, () => is_filter_enabled, () => {
@@ -1727,10 +1789,10 @@
 
         let nr_resync_token = 0;
         function schedule_nr_resync() {
-            if (!is_nr_enabled || !activeFilters.reset_nr) return;
+            if (!(is_nr_enabled || is_dtln_enabled) || !activeFilters.reset_nr) return;
             const token = ++nr_resync_token;
             setTimeout(function () {
-                if (token === nr_resync_token && is_nr_enabled && activeFilters.reset_nr) activeFilters.reset_nr();
+                if (token === nr_resync_token && (is_nr_enabled || is_dtln_enabled) && activeFilters.reset_nr) activeFilters.reset_nr();
             }, 600);
         }
 
@@ -1749,11 +1811,12 @@
                 dtln_reset_runtime();
                 ai_ensure_loaded();
             }
+            apply_filter_settings();
             schedule_nr_resync();
         }
 
-        var btnAiObj = createBtn('DT', 'Enable/Disable AI Speech Enhancement (DTLN, best for AM). Long press for settings.', true, () => is_dtln_enabled && dtln.engine === 'dtln', () => select_ai_engine('dtln'), (rect) => show_dtln_menu(rect));
-        var btnRnObj = createBtn('RN', 'Enable/Disable AI Speech Enhancement (RNNoise). Long press for settings.', true, () => is_dtln_enabled && dtln.engine === 'rnnoise', () => select_ai_engine('rnnoise'), (rect) => show_rnnoise_menu(rect));
+        var btnAiObj = createBtn('DT', 'Enable/Disable AI Speech Enhancement (DTLN, best for AM) with automatic Noise Reduction. Long press for settings.', true, () => is_dtln_enabled && dtln.engine === 'dtln', () => select_ai_engine('dtln'), (rect) => show_dtln_menu(rect));
+        var btnRnObj = createBtn('RN', 'Enable/Disable AI Speech Enhancement (RNNoise) with automatic Noise Reduction. Long press for settings.', true, () => is_dtln_enabled && dtln.engine === 'rnnoise', () => select_ai_engine('rnnoise'), (rect) => show_rnnoise_menu(rect));
         dtln.buttons.dtln = btnAiObj;
         dtln.buttons.rnnoise = btnRnObj;
 
@@ -2061,7 +2124,7 @@
             last_modulation = current_mod;
 
             // Reset NR state before applying new settings for the new mode
-            if (is_nr_enabled && activeFilters.reset_nr) {
+            if ((is_nr_enabled || is_dtln_enabled) && activeFilters.reset_nr) {
                 activeFilters.reset_nr();
             }
             if (dtln.enabled && dtln.ready) {
@@ -2095,6 +2158,8 @@
         let modKey = get_config_mode(last_modulation);
         let baseSettings = CONFIG[modKey];
         const aiDefaults = ai_mode_defaults();
+        const nrEnabled = is_nr_enabled || is_dtln_enabled;
+        const nrWasEnabled = activeFilters.nrSettings && activeFilters.nrSettings.enabled;
         effectiveNotchQ = (override_settings.notchQ !== null && override_settings.notchQ !== undefined) ? override_settings.notchQ : (baseSettings.notchQ || 30);
 
         let effectiveAirGain = (override_settings.airGain !== null && override_settings.airGain !== undefined) ? override_settings.airGain : (baseSettings.airGain !== undefined ? baseSettings.airGain : 0);
@@ -2104,7 +2169,7 @@
         effectiveCompLPF = (override_settings.compLPF !== null && override_settings.compLPF !== undefined) ? override_settings.compLPF : (baseSettings.compLPF || 3000);
 
         let nrSettings = {
-            enabled: is_nr_enabled,
+            enabled: nrEnabled,
             gain: (override_settings.nr_gain !== null && override_settings.nr_gain !== undefined) ? override_settings.nr_gain : (baseSettings.nr_gain || 0),
             level: (override_settings.nr_level !== null && override_settings.nr_level !== undefined) ? override_settings.nr_level : 15
         };
@@ -2141,7 +2206,7 @@
             effectivePeakFreq = 2000;
             effectivePeakQ = 1.0;
 
-            if (is_nr_enabled && get_config_mode(last_modulation) === 'am') {
+            if (nrEnabled && modKey === 'am') {
                 effectivePeakGain = 6.0;
                 effectivePeakFreq = 500;
                 effectivePeakQ = 1.0;
@@ -2174,17 +2239,18 @@
                 processor.port.postMessage({ type: 'settings', value: workletSettings });
             }
         });
+        if (nrEnabled && !nrWasEnabled && activeFilters.reset_nr) activeFilters.reset_nr();
 
         let finalAirGain = is_compressor_enabled ? effectiveAirGain : 0;
-        if (!is_filter_enabled && is_nr_enabled && get_config_mode(last_modulation) === 'am') {
+        if (!is_filter_enabled && nrEnabled && modKey === 'am') {
             finalAirGain = 5.0;
         }
         window.AudioFilterModules.equalizer.apply(activeFilters, {
             highpass: effectiveHP,
             lowpass: effectiveLP,
             gain: effectiveGain,
-            loudnessGain: ((is_filter_enabled && is_loudness_enabled) || (is_nr_enabled && get_config_mode(last_modulation) === 'am')) ? 12 : 0,
-            updatePeaking: is_filter_enabled || (is_nr_enabled && get_config_mode(last_modulation) === 'am'),
+            loudnessGain: ((is_filter_enabled && is_loudness_enabled) || (nrEnabled && modKey === 'am')) ? 12 : 0,
+            updatePeaking: is_filter_enabled || (nrEnabled && modKey === 'am'),
             peakingFreq: effectivePeakFreq,
             peakingQ: effectivePeakQ,
             peakingGain: effectivePeakGain,
