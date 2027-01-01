@@ -294,7 +294,9 @@
     const DTLN_RING_SIZE = 65536;
     const DTLN_STATE_LEN = 1 * 2 * 128 * 2;
     const RNNOISE_FRAME = 480;
+    const RNNOISE_RATE = 48000;
     const AI_MAX_QUEUE_SECONDS = 0.12;
+    const AI_PREBUFFER_SECONDS = 0.04;
     let aiLastOverrunWarning = 0;
 
     function ai_warn_overrun() {
@@ -305,66 +307,12 @@
         }
     }
 
-    const dtlnBitRev = new Uint16Array(DTLN_BLOCK);
-    const dtlnCos = new Float32Array(DTLN_BLOCK / 2);
-    const dtlnSin = new Float32Array(DTLN_BLOCK / 2);
-    const dtlnReal = new Float32Array(DTLN_BLOCK);
-    const dtlnImag = new Float32Array(DTLN_BLOCK);
-    const dtlnMag = new Float32Array(DTLN_BLOCK / 2 + 1);
-    const dtlnPhase = new Float32Array(DTLN_BLOCK / 2 + 1);
-
-    (function initDtlnFFT() {
-        let m = 0, temp = DTLN_BLOCK;
-        while (temp > 1) { temp >>= 1; m++; }
-        for (let i = 0; i < DTLN_BLOCK; i++) {
-            let j = 0, k = i;
-            for (let l = 0; l < m; l++) { j = (j << 1) | (k & 1); k >>= 1; }
-            dtlnBitRev[i] = j;
-        }
-        for (let i = 0; i < DTLN_BLOCK / 2; i++) {
-            const theta = -2 * Math.PI * i / DTLN_BLOCK;
-            dtlnCos[i] = Math.cos(theta);
-            dtlnSin[i] = Math.sin(theta);
-        }
-    })();
-
-    function dtlnFFT(real, imag, inverse) {
-        for (let i = 0; i < DTLN_BLOCK; i++) {
-            const j = dtlnBitRev[i];
-            if (i < j) {
-                const tr = real[i]; real[i] = real[j]; real[j] = tr;
-                const ti = imag[i]; imag[i] = imag[j]; imag[j] = ti;
-            }
-        }
-        let halfSize = 1;
-        while (halfSize < DTLN_BLOCK) {
-            const step = DTLN_BLOCK / (2 * halfSize);
-            for (let i = 0; i < DTLN_BLOCK; i += 2 * halfSize) {
-                for (let k = 0, tIdx = 0; k < halfSize; k++, tIdx += step) {
-                    const t_cos = dtlnCos[tIdx];
-                    const t_sin = inverse ? -dtlnSin[tIdx] : dtlnSin[tIdx];
-                    const j = i + k + halfSize;
-                    const tr = t_cos * real[j] - t_sin * imag[j];
-                    const ti = t_cos * imag[j] + t_sin * real[j];
-                    real[j] = real[i + k] - tr;
-                    imag[j] = imag[i + k] - ti;
-                    real[i + k] += tr;
-                    imag[i + k] += ti;
-                }
-            }
-            halfSize <<= 1;
-        }
-        if (inverse) {
-            const invSize = 1.0 / DTLN_BLOCK;
-            for (let i = 0; i < DTLN_BLOCK; i++) { real[i] *= invSize; imag[i] *= invSize; }
-        }
-    }
-
-    const RESAMPLE_A = 3;
-    const RESAMPLE_PHASES = 256;
-    const RESAMPLE_TAPS = 2 * RESAMPLE_A;
-    const resampleKernel = new Float32Array(RESAMPLE_PHASES * RESAMPLE_TAPS);
-    (function initResampleKernel() {
+    // Also serialized into the DTLN worker, so it has to stay self-contained.
+    function createResamplerFactory() {
+        const RESAMPLE_A = 3;
+        const RESAMPLE_PHASES = 256;
+        const RESAMPLE_TAPS = 2 * RESAMPLE_A;
+        const resampleKernel = new Float32Array(RESAMPLE_PHASES * RESAMPLE_TAPS);
         function lanczos(x) {
             if (x === 0) return 1;
             if (x <= -RESAMPLE_A || x >= RESAMPLE_A) return 0;
@@ -378,32 +326,32 @@
                 resampleKernel[p * RESAMPLE_TAPS + t] = lanczos(frac - k);
             }
         }
-    })();
 
-    function createResampler(ratio) {
-        let history = [];
-        let pos = RESAMPLE_A - 1;
-        return function (input) {
-            for (let i = 0; i < input.length; i++) history.push(input[i]);
-            const output = [];
-            while (true) {
-                const idx = Math.floor(pos);
-                if (idx + RESAMPLE_A >= history.length || idx - RESAMPLE_A + 1 < 0) break;
-                const frac = pos - idx;
-                const phase = Math.min(RESAMPLE_PHASES - 1, Math.floor(frac * RESAMPLE_PHASES));
-                const base = idx - RESAMPLE_A + 1;
-                const koff = phase * RESAMPLE_TAPS;
-                let acc = 0;
-                for (let t = 0; t < RESAMPLE_TAPS; t++) acc += history[base + t] * resampleKernel[koff + t];
-                output.push(acc);
-                pos += ratio;
-            }
-            const minNeeded = Math.floor(pos) - RESAMPLE_A + 1;
-            if (minNeeded > 0) {
-                history.splice(0, minNeeded);
-                pos -= minNeeded;
-            }
-            return output;
+        return function createResampler(ratio) {
+            let history = [];
+            let pos = RESAMPLE_A - 1;
+            return function (input) {
+                for (let i = 0; i < input.length; i++) history.push(input[i]);
+                const output = [];
+                while (true) {
+                    const idx = Math.floor(pos);
+                    if (idx + RESAMPLE_A >= history.length || idx - RESAMPLE_A + 1 < 0) break;
+                    const frac = pos - idx;
+                    const phase = Math.min(RESAMPLE_PHASES - 1, Math.floor(frac * RESAMPLE_PHASES));
+                    const base = idx - RESAMPLE_A + 1;
+                    const koff = phase * RESAMPLE_TAPS;
+                    let acc = 0;
+                    for (let t = 0; t < RESAMPLE_TAPS; t++) acc += history[base + t] * resampleKernel[koff + t];
+                    output.push(acc);
+                    pos += ratio;
+                }
+                const minNeeded = Math.floor(pos) - RESAMPLE_A + 1;
+                if (minNeeded > 0) {
+                    history.splice(0, minNeeded);
+                    pos -= minNeeded;
+                }
+                return output;
+            };
         };
     }
 
@@ -423,59 +371,47 @@
         rnTarget: 0.7,
         rnMaxBoost: 60,
         rnWetMix: 0.85,
-        rnDry: [],
-        aiEnvelope: 0.01,
-        aiLastGain: 1,
         inputBoost: Math.pow(10, 18 / 20),
-        rnVadProbability: 0,
-        rnVadHangFrames: 0,
-        session1: null,
-        session2: null,
-        state1: null,
-        state2: null,
-        rnLoaded: false,
-        winBuf: new Float32Array(DTLN_BLOCK),
-        outBuf: new Float32Array(DTLN_BLOCK),
-        pending16k: [],
-        pendingOut16k: [],
-        dryDelay: null,
-        resampleIn: null,
-        resampleOut: null,
-        inRing: null, inHead: 0, inTail: 0, inCount: 0,
         outRing: null, outHead: 0, outTail: 0, outCount: 0,
-        pumpTimer: null,
         outputSink: null,
         ioPort: null,
         buttons: {}
     };
 
-    function ai_rate() {
-        return dtln.engine === 'dtln' ? DTLN_RATE : 48000;
+    // One worker per engine: { controller, ready, port }
+    const aiWorkers = {};
+
+    function ai_worker_settings() {
+        return {
+            gainDb: dtln.gainDb, maskFloor: dtln.maskFloor, presence: dtln.presence, wetMix: dtln.wetMix,
+            inputBoost: dtln.inputBoost, rnTarget: dtln.rnTarget, rnMaxBoost: dtln.rnMaxBoost, rnWetMix: dtln.rnWetMix
+        };
     }
-    function ai_frame_size() {
-        if (dtln.engine === 'rnnoise') return RNNOISE_FRAME;
-        return DTLN_HOP;
+
+    function ai_active_worker() {
+        const worker = aiWorkers[dtln.engine];
+        return dtln.ready && dtln.readyEngine === dtln.engine && worker && worker.ready ? worker : null;
+    }
+
+    // In AudioWorklet mode the audio goes directly between worklet and worker, bypassing this thread.
+    function ai_sync_route() {
+        if (!dtln.ioPort) return;
+        Object.keys(aiWorkers).forEach(function (engine) {
+            const worker = aiWorkers[engine];
+            if (!worker.ready || worker.port === dtln.ioPort) return;
+            const channel = new MessageChannel();
+            worker.controller.connect(channel.port1);
+            dtln.ioPort.postMessage({ type: 'connect', engine: engine, port: channel.port2 }, [channel.port2]);
+            worker.port = dtln.ioPort;
+        });
+        dtln.ioPort.postMessage({ type: 'route', engine: ai_active_worker() ? dtln.engine : null });
     }
 
     function dtln_reset_runtime() {
-        dtln.winBuf.fill(0);
-        dtln.outBuf.fill(0);
-        dtln.pending16k = [];
-        dtln.pendingOut16k = [];
-        dtln.presenceState = 0;
-        dtln.dryDelay = new Array(DTLN_BLOCK - DTLN_HOP).fill(0);
-        if (dtln.state1) dtln.state1.fill(0);
-        if (dtln.state2) dtln.state2.fill(0);
-        const rate = ai_rate();
-        dtln.resampleIn = createResampler(dtln.ctxRate / rate);
-        dtln.resampleOut = createResampler(rate / dtln.ctxRate);
-        dtln.inHead = dtln.inTail = dtln.inCount = 0;
         dtln.outHead = dtln.outTail = dtln.outCount = 0;
-        dtln.aiEnvelope = 0.01;
-        dtln.aiLastGain = 1;
-        dtln.rnVadProbability = 0;
-        dtln.rnVadHangFrames = 0;
-        dtln.rnDry = [];
+        const worker = aiWorkers[dtln.engine];
+        if (worker) worker.controller.reset(dtln.ctxRate, ai_worker_settings());
+        ai_sync_route();
         if (dtln.ioPort) dtln.ioPort.postMessage({ type: 'reset' });
     }
 
@@ -509,25 +445,6 @@
         return filterModulesPromise;
     }
 
-    function dtln_load_ort() {
-        if (window.ort) return Promise.resolve();
-        return new Promise(function (resolve, reject) {
-            const s = document.createElement('script');
-            s.src = dtln.basePath + 'ort/ort.min.js';
-            s.onload = function () { resolve(); };
-            s.onerror = function () { reject(new Error('Failed to load onnxruntime-web')); };
-            document.head.appendChild(s);
-        });
-    }
-
-    let aiWorkerController = null;
-    function ai_worker_request(message, transfer) {
-        if (!aiWorkerController) {
-            aiWorkerController = window.AudioFilterModules.aiEnhancement.createRnnoiseWorkerController();
-        }
-        return aiWorkerController.request(message, transfer);
-    }
-
     function dtln_refresh_button() {
         const btn = dtln.buttons[dtln.engine];
         if (!btn) return;
@@ -538,12 +455,6 @@
         }
     }
 
-    function ai_ensure_loaded() {
-        if (dtln.engine === 'rnnoise') return rnnoise_ensure_loaded();
-        if (dtln.engine === 'dtln') return dtln_ensure_loaded();
-        return Promise.resolve(false);
-    }
-
     function ai_disable_on_load_failure() {
         dtln.enabled = false;
         is_dtln_enabled = false;
@@ -552,140 +463,63 @@
         if (activeFilters.nrSettings) apply_filter_settings();
     }
 
-    async function dtln_ensure_loaded() {
-        if (dtln.ready && dtln.readyEngine === 'dtln') return true;
-        if (dtln.loading) return false;
-        dtln.loading = true;
-        dtln_refresh_button();
-        try {
-            dtln.basePath = dtln.basePath || dtln_get_base_path();
-            await dtln_load_ort();
-            ort.env.wasm.wasmPaths = dtln.basePath + 'ort/';
-            ort.env.wasm.numThreads = 1;
-            dtln.session1 = await ort.InferenceSession.create(dtln.basePath + 'model_1.onnx', { executionProviders: ['wasm'] });
-            dtln.session2 = await ort.InferenceSession.create(dtln.basePath + 'model_2.onnx', { executionProviders: ['wasm'] });
-            dtln.state1 = new Float32Array(DTLN_STATE_LEN);
-            dtln.state2 = new Float32Array(DTLN_STATE_LEN);
-            dtln.ready = true;
-            dtln.readyEngine = 'dtln';
-            dtln_reset_runtime();
-            if (dtln.ioPort) dtln.ioPort.postMessage({ type: 'settings', enabled: dtln.enabled });
-        } catch (e) {
-            console.error(`[${PLUGIN_ID}] Failed to load DTLN model:`, e);
-            ai_disable_on_load_failure();
-        } finally {
-            dtln.loading = false;
-            dtln_refresh_button();
-        }
-        return dtln.ready && dtln.readyEngine === 'dtln';
-    }
-
-    async function rnnoise_ensure_loaded() {
-        if (dtln.ready && dtln.readyEngine === 'rnnoise') return true;
-        if (dtln.loading) return false;
-        dtln.loading = true;
-        dtln_refresh_button();
-        try {
-            dtln.basePath = dtln.basePath || dtln_get_base_path();
-            if (!dtln.rnLoaded) {
-                await ai_worker_request({ type: 'init-rnnoise', basePath: dtln.basePath });
-                dtln.rnLoaded = true;
+    function ai_create_worker(engine) {
+        const entry = { controller: null, ready: false, port: null };
+        const modules = window.AudioFilterModules;
+        entry.controller = modules.dtln.createWorkerController({
+            engine: (engine === 'dtln' ? modules.dtln : modules.aiEnhancement).engine,
+            createResamplerFactory: createResamplerFactory,
+            // Only used by the ScriptProcessor fallback; the worklet is connected to the worker directly.
+            onOutput: function (samples) {
+                if (dtln.enabled && dtln.engine === engine && ai_active_worker() && dtln.outputSink) dtln.outputSink(samples);
+            },
+            onOverrun: ai_warn_overrun,
+            onFailure: function (error) {
+                console.error(`[${PLUGIN_ID}] AI worker failed (${engine}):`, error);
+                entry.ready = false;
+                entry.port = null;
+                if (dtln.readyEngine === engine) dtln.ready = false;
+                ai_sync_route();
+                if (dtln.engine === engine) ai_disable_on_load_failure();
             }
-            dtln.ready = true;
-            dtln.readyEngine = 'rnnoise';
-            dtln_reset_runtime();
-            if (dtln.ioPort) dtln.ioPort.postMessage({ type: 'settings', enabled: dtln.enabled });
-        } catch (e) {
-            console.error(`[${PLUGIN_ID}] Failed to load RNNoise:`, e);
-            ai_disable_on_load_failure();
-        } finally {
-            dtln.loading = false;
-            dtln_refresh_button();
-        }
-        return dtln.ready && dtln.readyEngine === 'rnnoise';
-    }
-
-    async function dtlnProcessHop(hop) {
-        return window.AudioFilterModules.dtln.processHop(dtln, hop, {
-            blockSize: DTLN_BLOCK,
-            hopSize: DTLN_HOP,
-            real: dtlnReal,
-            imag: dtlnImag,
-            magnitude: dtlnMag,
-            phase: dtlnPhase,
-            fft: dtlnFFT,
-            ort: ort
         });
+        return entry;
     }
 
-    function ai_process_rnnoise_hop(hop) {
-        if (!aiWorkerController) {
-            aiWorkerController = window.AudioFilterModules.aiEnhancement.createRnnoiseWorkerController();
-        }
-        return aiWorkerController.processHop(dtln, hop);
-    }
-
-    async function dtlnPump() {
-        if (!dtln.enabled || !dtln.ready || dtln.readyEngine !== dtln.engine) { dtln.pumpTimer = setTimeout(dtlnPump, 20); return; }
+    async function ai_ensure_loaded() {
+        const engine = dtln.engine;
+        if (engine !== 'dtln' && engine !== 'rnnoise') return false;
+        if (dtln.ready && dtln.readyEngine === engine) return true;
+        if (dtln.loading) return false;
+        dtln.loading = true;
+        dtln_refresh_button();
         try {
-            if (dtln.inCount > 0) {
-                const chunk = new Float32Array(dtln.inCount);
-                for (let i = 0; i < chunk.length; i++) {
-                    chunk[i] = dtln.inRing[dtln.inHead];
-                    dtln.inHead = (dtln.inHead + 1) % DTLN_RING_SIZE;
-                }
-                dtln.inCount = 0;
-                const resampled = dtln.resampleIn(chunk);
-                for (let i = 0; i < resampled.length; i++) dtln.pending16k.push(resampled[i]);
-            }
-
-            const hopSize = ai_frame_size();
-            while (dtln.pending16k.length >= hopSize && dtln.enabled) {
-                const hop = dtln.pending16k.splice(0, hopSize);
-                if (dtln.engine === 'rnnoise') {
-                    const out = await ai_process_rnnoise_hop(hop);
-                    for (let i = 0; i < out.length; i++) dtln.pendingOut16k.push(out[i]);
-                } else {
-                    await dtlnProcessHop(hop);
-                }
-            }
-
-            if (dtln.pendingOut16k.length > 0) {
-                const outChunk = new Float32Array(dtln.pendingOut16k);
-                dtln.pendingOut16k = [];
-                const outResampled = dtln.resampleOut(outChunk);
-                if (outResampled.length > 0 && dtln.outputSink) {
-                    const gainLin = Math.pow(10, dtln.gainDb / 20);
-                    const buf = new Float32Array(outResampled.length);
-                    for (let i = 0; i < outResampled.length; i++) {
-                        const sample = outResampled[i];
-                        const emphasized = sample + dtln.presence * (sample - dtln.presenceState);
-                        dtln.presenceState = sample;
-                        buf[i] = emphasized * gainLin;
-                    }
-                    dtln.outputSink(buf);
-                }
-            }
+            dtln.basePath = dtln.basePath || dtln_get_base_path();
+            const worker = aiWorkers[engine] || (aiWorkers[engine] = ai_create_worker(engine));
+            const config = engine === 'dtln'
+                ? { blockSize: DTLN_BLOCK, hopSize: DTLN_HOP, rate: DTLN_RATE, stateLength: DTLN_STATE_LEN }
+                : { hopSize: RNNOISE_FRAME, rate: RNNOISE_RATE };
+            config.maxQueueSeconds = AI_MAX_QUEUE_SECONDS;
+            // The worker has no document base URL to resolve relative paths against.
+            await worker.controller.load(new URL(dtln.basePath, window.location.href).href, config);
+            worker.ready = true;
+            dtln.ready = true;
+            dtln.readyEngine = engine;
+            dtln_reset_runtime();
+            if (dtln.ioPort) dtln.ioPort.postMessage({ type: 'settings', enabled: dtln.enabled });
         } catch (e) {
-            console.error(`[${PLUGIN_ID}] AI processing error:`, e);
+            console.error(`[${PLUGIN_ID}] Failed to load AI model (${engine}):`, e);
+            ai_disable_on_load_failure();
+        } finally {
+            dtln.loading = false;
+            dtln_refresh_button();
         }
-        dtln.pumpTimer = setTimeout(dtlnPump, 4);
+        return dtln.ready && dtln.readyEngine === engine;
     }
 
     function dtln_push_input(samples) {
-        const limit = Math.min(DTLN_RING_SIZE, Math.ceil(dtln.ctxRate * AI_MAX_QUEUE_SECONDS));
-        const start = Math.max(0, samples.length - limit);
-        const excess = Math.max(0, dtln.inCount + samples.length - start - limit);
-        if (start || excess) {
-            dtln.inHead = (dtln.inHead + excess) % DTLN_RING_SIZE;
-            dtln.inCount -= excess;
-            ai_warn_overrun();
-        }
-        for (let i = start; i < samples.length; i++) {
-            dtln.inRing[dtln.inTail] = samples[i];
-            dtln.inTail = (dtln.inTail + 1) % DTLN_RING_SIZE;
-            dtln.inCount++;
-        }
+        const worker = ai_active_worker();
+        if (worker) worker.controller.input(samples.slice());
     }
 
     function createDtlnScriptProcessorNode(ctx) {
@@ -737,20 +571,13 @@
         });
         node.isCustomFilter = true;
         node.port.onmessage = function (event) {
-            if (!event.data) return;
-            if (event.data.type === 'input') {
-                if (ctx.currentTime - event.data.time > AI_MAX_QUEUE_SECONDS) ai_warn_overrun();
-                else dtln_push_input(event.data.samples);
-            } else if (event.data.type === 'overrun') {
-                ai_warn_overrun();
-            }
+            if (event.data && event.data.type === 'overrun') ai_warn_overrun();
         };
         if (node.port.start) node.port.start();
         dtln.ioPort = node.port;
-        dtln.outputSink = function (chunk) {
-            node.port.postMessage({ type: 'output', samples: chunk }, [chunk.buffer]);
-        };
+        dtln.outputSink = null;
         node.port.postMessage({ type: 'settings', enabled: dtln.enabled });
+        ai_sync_route();
         return node;
     }
 
@@ -918,49 +745,67 @@
                     this.outOffset = 0;
                     this.outCount = 0;
                     this.lastOverrunWarning = -Infinity;
+                    this.priming = true;
+                    this.workerPorts = {};
+                    this.workerPort = null;
                     this.port.onmessage = (event) => {
                         const d = event.data;
                         if (d.type === 'settings') {
                             this.enabled = !!d.enabled;
                             if (!this.enabled) this.resetOutput();
-                        } else if (d.type === 'output' && this.enabled) {
-                            let samples = d.samples;
-                            let excess = Math.max(0, this.outCount + samples.length - Math.ceil(sampleRate * ${AI_MAX_QUEUE_SECONDS}));
-                            if (excess > 0 && currentTime - this.lastOverrunWarning >= 5) {
-                                this.port.postMessage({ type: 'overrun' });
-                                this.lastOverrunWarning = currentTime;
-                            }
-                            while (excess > 0 && this.outQueue.length) {
-                                const available = this.outQueue[0].length - this.outOffset;
-                                const drop = Math.min(excess, available);
-                                this.outOffset += drop;
-                                this.outCount -= drop;
-                                excess -= drop;
-                                if (this.outOffset === this.outQueue[0].length) {
-                                    this.outQueue.shift();
-                                    this.outOffset = 0;
-                                }
-                            }
-                            if (excess > 0) samples = samples.subarray(excess);
-                            if (samples.length) {
-                                this.outQueue.push(samples);
-                                this.outCount += samples.length;
-                            }
+                        } else if (d.type === 'connect') {
+                            const port = d.port;
+                            this.workerPorts[d.engine] = port;
+                            port.onmessage = (e) => {
+                                if (this.workerPort === port && e.data.type === 'output') this.queueOutput(e.data.samples);
+                            };
+                        } else if (d.type === 'route') {
+                            this.workerPort = this.workerPorts[d.engine] || null;
                         } else if (d.type === 'reset') this.resetOutput();
                     };
+                }
+                queueOutput(samples) {
+                    if (!this.enabled) return;
+                    let excess = Math.max(0, this.outCount + samples.length - Math.ceil(sampleRate * ${AI_MAX_QUEUE_SECONDS}));
+                    if (excess > 0 && currentTime - this.lastOverrunWarning >= 5) {
+                        this.port.postMessage({ type: 'overrun' });
+                        this.lastOverrunWarning = currentTime;
+                    }
+                    while (excess > 0 && this.outQueue.length) {
+                        const available = this.outQueue[0].length - this.outOffset;
+                        const drop = Math.min(excess, available);
+                        this.outOffset += drop;
+                        this.outCount -= drop;
+                        excess -= drop;
+                        if (this.outOffset === this.outQueue[0].length) {
+                            this.outQueue.shift();
+                            this.outOffset = 0;
+                        }
+                    }
+                    if (excess > 0) samples = samples.subarray(excess);
+                    if (samples.length) {
+                        this.outQueue.push(samples);
+                        this.outCount += samples.length;
+                    }
                 }
                 resetOutput() {
                     this.outQueue = [];
                     this.outOffset = 0;
                     this.outCount = 0;
+                    this.priming = true;
                 }
                 process(inputs, outputs) {
                     const input = inputs[0] && inputs[0][0];
                     const output = outputs[0] && outputs[0][0];
                     if (!input || !output) return true;
-                    if (this.enabled) this.port.postMessage({ type: 'input', samples: input.slice(), time: currentTime });
+                    if (this.enabled && this.workerPort) {
+                        this.workerPort.postMessage({ type: 'input', samples: input.slice() });
+                    }
+                    // A small initial reserve absorbs compute spikes. Later underruns rebuild it by themselves,
+                    // because late audio queues up behind the gap.
+                    if (this.priming && this.outCount >= Math.ceil(sampleRate * ${AI_PREBUFFER_SECONDS})) this.priming = false;
                     for (let i = 0; i < output.length; i++) {
-                        if (this.outQueue.length > 0) {
+                        if (!this.priming && this.outQueue.length > 0) {
                             const chunk = this.outQueue[0];
                             output[i] = chunk[this.outOffset++];
                             this.outCount--;
@@ -1132,10 +977,8 @@
         activeFilters.dtlnProcessor = dtlnPlaceholder;
 
         dtln.ctxRate = ctx.sampleRate;
-        dtln.inRing = new Float32Array(DTLN_RING_SIZE);
         dtln.outRing = new Float32Array(DTLN_RING_SIZE);
         dtln_reset_runtime();
-        if (!dtln.pumpTimer) dtln.pumpTimer = setTimeout(dtlnPump, 4);
 
         // NR placeholder; the real processor is selected below per context.
         const nrProcessor = ctx.createGain();
@@ -1338,6 +1181,7 @@
         if (viz_cache.w !== w || viz_cache.maxFreq !== maxFreq) {
             viz_cache.w = w;
             viz_cache.maxFreq = maxFreq;
+            viz_cache.curveKey = null;
             viz_cache.freqArray = new Float32Array(w);
             viz_cache.magResponse = new Float32Array(w);
             viz_cache.phaseResponse = new Float32Array(w);
@@ -1353,18 +1197,16 @@
         const drawCurve = (color, fill, nodes) => {
             if (!nodes || nodes.length === 0) return;
 
-            totalResp.fill(1.0);
-
-            let hasNodes = false;
-            nodes.forEach(node => {
-                if (node && node.getFrequencyResponse) {
+            // The response only changes with the filter parameters or the graph geometry, not per frame.
+            const key = [w, maxFreq, ...nodes.map(n => `${n.frequency.value}/${n.Q.value}/${n.gain.value}`)].join();
+            if (viz_cache.curveKey !== key) {
+                totalResp.fill(1.0);
+                nodes.forEach(node => {
                     node.getFrequencyResponse(freqArray, magResponse, phaseResponse);
                     for(let i=0; i<w; i++) totalResp[i] *= magResponse[i];
-                    hasNodes = true;
-                }
-            });
-
-            if (!hasNodes) return;
+                });
+                viz_cache.curveKey = key;
+            }
 
             ctx.beginPath();
             ctx.strokeStyle = color;
@@ -2230,6 +2072,7 @@
         dtln.rnTarget = (override_settings.rn_target !== null && override_settings.rn_target !== undefined) ? override_settings.rn_target : aiDefaults.rnTarget;
         dtln.rnMaxBoost = (override_settings.rn_boost !== null && override_settings.rn_boost !== undefined) ? override_settings.rn_boost : aiDefaults.rnBoost;
         dtln.rnWetMix = (override_settings.rn_mix !== null && override_settings.rn_mix !== undefined) ? override_settings.rn_mix : aiDefaults.rnMix;
+        if (aiWorkers[dtln.engine]) aiWorkers[dtln.engine].controller.settings(ai_worker_settings());
         const humFrequency = override_settings.humFrequency !== null && override_settings.humFrequency !== undefined ? override_settings.humFrequency : 50;
         const humHarmonics = override_settings.humHarmonics !== null && override_settings.humHarmonics !== undefined ? override_settings.humHarmonics : 4;
         window.AudioFilterModules.humFilter.apply(activeFilters.humFilters, is_hum_filter_enabled, humFrequency, humHarmonics, activeFilters.gain ? activeFilters.gain.context.sampleRate : 48000);
